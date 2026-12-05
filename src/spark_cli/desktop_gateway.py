@@ -121,7 +121,8 @@ class DesktopGatewaySupervisor:
             from gateway.run import start_gateway
 
             loop.run_until_complete(
-                start_gateway(on_runner=self._capture_runner)
+                # The desktop sidecar already owns the dashboard server.
+                start_gateway(on_runner=self._capture_runner, serve_dashboard=False)
             )
         except SystemExit:
             logger.debug("Ignoring error in _run()", exc_info=True)

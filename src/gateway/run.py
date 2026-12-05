@@ -1520,7 +1520,7 @@ class GatewayRunner:
         task.add_done_callback(self._background_tasks.discard)
         return True
 
-    async def start(self) -> bool:
+    async def start(self, *, serve_dashboard: bool = True) -> bool:
         """
         Start the gateway and all configured platform adapters.
 
@@ -1811,7 +1811,7 @@ class GatewayRunner:
             _dash = _scfg.get("dashboard") or {}
             if not isinstance(_dash, dict):
                 _dash = {}
-            if _dash.get("enabled_with_gateway", True):
+            if serve_dashboard and _dash.get("enabled_with_gateway", True):
                 _host = str(_dash.get("host", "0.0.0.0"))
                 _port = int(_dash.get("port", 9119))
 
@@ -9743,6 +9743,8 @@ async def start_gateway(
     replace: bool = False,
     verbosity: int | None = 0,
     on_runner: Callable[["GatewayRunner"], None] | None = None,
+    *,
+    serve_dashboard: bool = True,
 ) -> bool:
     """
     Start the gateway and run until interrupted.
@@ -9756,6 +9758,7 @@ async def start_gateway(
         replace: If True, kill any existing gateway instance before starting.
                  Useful for systemd services to avoid restart-loop deadlocks
                  when the previous process hasn't fully exited yet.
+        serve_dashboard: Allow the gateway to serve its configured dashboard.
     """
     # ── Duplicate-instance guard ──────────────────────────────────────
     # Prevent two gateways from running under the same SPARK_HOME.
@@ -9890,7 +9893,7 @@ async def start_gateway(
         logger.info("Skipping signal handlers (not running in main thread).")
 
     # Start the gateway
-    success = await runner.start()
+    success = await runner.start(serve_dashboard=serve_dashboard)
     if not success:
         return False
     if runner.should_exit_cleanly:
