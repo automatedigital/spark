@@ -1,0 +1,121 @@
+name: Linux desktop release build
+
+on:
+  push:
+    branches: [fix/linux-desktop-v1.5.0]
+    paths:
+      - .github/workflows/linux-desktop-release.yml
+      - src/spark_cli/web/src-tauri/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: src/spark_cli/web/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src/spark_cli/web/src-tauri
+
+      - name: Install Linux build and desktop test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y             libwebkit2gtk-4.1-dev libxdo-dev libayatana-appindicator3-dev             librsvg2-dev libssl-dev patchelf libfuse2 xvfb xauth dbus-x11 xdotool
+
+      - name: Build and audit the frozen backend
+        run: |
+          python -m venv .venv
+          . .venv/bin/activate
+          python -m pip install -e '.[web,pty,messaging]' 'pyinstaller>=6.0,<7'
+          python scripts/check_desktop_version.py
+          npm --prefix src/spark_cli/web ci
+          npm --prefix src/spark_cli/web run build
+          python -m PyInstaller spark-server.spec --noconfirm
+          python scripts/audit_desktop_resources.py             --sidecar-dir dist/spark-server --web-dist src/spark_cli/web_dist
+
+      - name: Bundle Spark AppImage
+        working-directory: src/spark_cli/web
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          mkdir -p src-tauri/resources
+          # PyInstaller creates library symlinks. Stage their file contents
+          # because Tauri's resource walker expects regular files.
+          cp -aL ../../../dist/spark-server src-tauri/resources/
+          cp -a ../../../skills src-tauri/resources/
+          npm run tauri -- build
+          install -m 755 src-tauri/target/release/bundle/appimage/*.AppImage "$RUNNER_TEMP/Spark.AppImage"
+
+      - name: Launch AppImage and verify packaged desktop lifecycle
+        shell: bash
+        run: |
+          . .venv/bin/activate
+          export SPARK_HOME="$RUNNER_TEMP/spark-packaged-acceptance"
+          export SPARK_WEB_FAKE_STREAMS=1
+          export APPIMAGE_EXTRACT_AND_RUN=1
+          export GDK_BACKEND=x11
+          mkdir -p "$SPARK_HOME"
+          xvfb-run -a dbus-run-session -- bash -euo pipefail <<'BASH'
+          log="$RUNNER_TEMP/spark-appimage.log"
+          status="$RUNNER_TEMP/spark-status.json"
+          base_url=http://127.0.0.1:9119
+          desktop_pid=
+          stop_desktop() {
+            if [[ -n "$desktop_pid" ]]; then
+              kill -- "-$desktop_pid" 2>/dev/null || true
+              wait "$desktop_pid" 2>/dev/null || true
+              desktop_pid=
+            fi
+          }
+          trap 'stop_desktop; cat "$log"' EXIT
+
+          start_desktop() {
+            local previous_instance=${1:-}
+            setsid "$RUNNER_TEMP/Spark.AppImage" >>"$log" 2>&1 &
+            desktop_pid=$!
+            for ((attempt = 0; attempt < 90; attempt++)); do
+              kill -0 "$desktop_pid" 2>/dev/null || return 1
+              if curl -fsS --max-time 2 "$base_url/api/status" -o "$status" 2>/dev/null &&
+                 jq -e --arg previous "$previous_instance" '
+                   .desktop and .desktop_platform == "linux" and
+                   .desktop_version == "1.5.0" and .gateway_running and
+                   .server_instance_id != $previous
+                 ' "$status" >/dev/null &&
+                 xdotool search --onlyvisible --name '^Spark$' >/dev/null; then
+                return 0
+              fi
+              sleep 1
+            done
+            cat "$status"
+            return 1
+          }
+
+          start_desktop
+          python scripts/desktop_runtime_acceptance.py --base-url "$base_url" --platform linux --phase prepare
+          instance=$(jq -r '.server_instance_id' "$status")
+          stop_desktop
+          start_desktop "$instance"
+          python scripts/desktop_runtime_acceptance.py --base-url "$base_url" --platform linux --phase resume
+          BASH
+
+      - name: Upload tested AppImage
+        uses: actions/upload-artifact@v7
+        with:
+          name: Spark-Linux-1.5.0-x64
+          path: ${{ runner.temp }}/Spark.AppImage
+          if-no-files-found: error
+          retention-days: 30
