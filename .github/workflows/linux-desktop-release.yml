@@ -6,6 +6,8 @@ on:
     paths:
       - .github/workflows/linux-desktop-release.yml
       - src/spark_cli/web/src-tauri/**
+      - src/gateway/run.py
+      - src/spark_cli/desktop_gateway.py
   workflow_dispatch:
 
 permissions:
@@ -30,6 +32,7 @@ jobs:
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: src/spark_cli/web/src-tauri
+          cache-on-failure: true
 
       - name: Install Linux build and desktop test dependencies
         run: |

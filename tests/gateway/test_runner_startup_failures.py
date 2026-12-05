@@ -134,6 +134,31 @@ async def test_runner_records_connected_platform_state_on_success(monkeypatch, t
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("serve_dashboard", [True, False])
+async def test_gateway_serves_dashboard_only_when_it_owns_it(monkeypatch, tmp_path, serve_dashboard):
+    import asyncio
+
+    monkeypatch.setenv("SPARK_HOME", str(tmp_path))
+    monkeypatch.setattr(
+        "spark_cli.config.load_config",
+        lambda: {"dashboard": {"enabled_with_gateway": True, "host": "127.0.0.1", "port": 9119}},
+    )
+    dashboard = AsyncMock()
+    monkeypatch.setattr("spark_cli.web_embed.run_dashboard_server", dashboard)
+    runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
+
+    try:
+        assert await runner.start(serve_dashboard=serve_dashboard)
+        await asyncio.sleep(0)
+        if serve_dashboard:
+            dashboard.assert_awaited_once_with("127.0.0.1", 9119, open_browser=False)
+        else:
+            dashboard.assert_not_called()
+    finally:
+        await runner.stop()
+
+
+@pytest.mark.asyncio
 async def test_start_gateway_verbosity_imports_redacting_formatter(monkeypatch, tmp_path):
     """Verbosity != None must not crash with NameError on RedactingFormatter (#8044)."""
     monkeypatch.setenv("SPARK_HOME", str(tmp_path))
@@ -145,7 +170,7 @@ async def test_start_gateway_verbosity_imports_redacting_formatter(monkeypatch, 
             self.exit_reason = None
             self.adapters = {}
 
-        async def start(self):
+        async def start(self, *, serve_dashboard=True):
             return True
 
         async def stop(self):
@@ -179,7 +204,7 @@ async def test_start_gateway_replace_force_uses_terminate_pid(monkeypatch, tmp_p
             self.exit_reason = None
             self.adapters = {}
 
-        async def start(self):
+        async def start(self, *, serve_dashboard=True):
             return True
 
         async def stop(self):
