@@ -1,13 +1,6 @@
 name: Linux desktop release build
 
 on:
-  push:
-    branches: [fix/linux-desktop-v1.5.0]
-    paths:
-      - .github/workflows/linux-desktop-release.yml
-      - src/spark_cli/web/src-tauri/**
-      - src/gateway/run.py
-      - src/spark_cli/desktop_gateway.py
   workflow_dispatch:
 
 permissions:
@@ -37,18 +30,27 @@ jobs:
       - name: Install Linux build and desktop test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y             libwebkit2gtk-4.1-dev libxdo-dev libayatana-appindicator3-dev             librsvg2-dev libssl-dev patchelf libfuse2 xvfb xauth dbus-x11 xdotool
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev libxdo-dev libayatana-appindicator3-dev \
+            librsvg2-dev libssl-dev patchelf libfuse2 xvfb xauth dbus-x11 xdotool
+
+      - name: Verify desktop version
+        id: version
+        run: |
+          python scripts/check_desktop_version.py
+          version=$(jq -er '.version' src/spark_cli/web/src-tauri/tauri.conf.json)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Build and audit the frozen backend
         run: |
           python -m venv .venv
           . .venv/bin/activate
           python -m pip install -e '.[web,pty,messaging]' 'pyinstaller>=6.0,<7'
-          python scripts/check_desktop_version.py
           npm --prefix src/spark_cli/web ci
           npm --prefix src/spark_cli/web run build
           python -m PyInstaller spark-server.spec --noconfirm
-          python scripts/audit_desktop_resources.py             --sidecar-dir dist/spark-server --web-dist src/spark_cli/web_dist
+          python scripts/audit_desktop_resources.py \
+            --sidecar-dir dist/spark-server --web-dist src/spark_cli/web_dist
 
       - name: Bundle Spark AppImage
         working-directory: src/spark_cli/web
@@ -65,6 +67,8 @@ jobs:
 
       - name: Launch AppImage and verify packaged desktop lifecycle
         shell: bash
+        env:
+          SPARK_EXPECTED_DESKTOP_VERSION: ${{ steps.version.outputs.version }}
         run: |
           . .venv/bin/activate
           export SPARK_HOME="$RUNNER_TEMP/spark-packaged-acceptance"
@@ -93,9 +97,9 @@ jobs:
             for ((attempt = 0; attempt < 90; attempt++)); do
               kill -0 "$desktop_pid" 2>/dev/null || return 1
               if curl -fsS --max-time 2 "$base_url/api/status" -o "$status" 2>/dev/null &&
-                 jq -e --arg previous "$previous_instance" '
+                 jq -e --arg previous "$previous_instance" --arg version "$SPARK_EXPECTED_DESKTOP_VERSION" '
                    .desktop and .desktop_platform == "linux" and
-                   .desktop_version == "1.5.0" and .gateway_running and
+                   .desktop_version == $version and .gateway_running and
                    .server_instance_id != $previous
                  ' "$status" >/dev/null &&
                  xdotool search --onlyvisible --name '^Spark$' >/dev/null; then
@@ -103,7 +107,7 @@ jobs:
               fi
               sleep 1
             done
-            cat "$status"
+            if [[ -f "$status" ]]; then cat "$status"; fi
             return 1
           }
 
@@ -118,7 +122,7 @@ jobs:
       - name: Upload tested AppImage
         uses: actions/upload-artifact@v7
         with:
-          name: Spark-Linux-1.5.0-x64
+          name: Spark-Linux-${{ steps.version.outputs.version }}-x64
           path: ${{ runner.temp }}/Spark.AppImage
           if-no-files-found: error
           retention-days: 30

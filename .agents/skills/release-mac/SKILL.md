@@ -8,7 +8,10 @@ description: >
 
 # Release Spark macOS Desktop App
 
-Publish `Spark.dmg` from the **repository root** to GitHub Releases with tag prefix `desktop-v*`.
+Upload `Spark.dmg` from the **repository root** to a `desktop-v*` GitHub Release.
+For a new release, stage the DMG on a draft. Follow the
+[desktop release download checks](../../../docs/agents/ci.md#desktop-release-downloads)
+before making the release latest.
 
 ## Step 1 — Verify the DMG
 
@@ -58,7 +61,7 @@ If the working tree is dirty, warn the user and ask whether to tag anyway or com
 **New release:**
 
 ```bash
-gh release create "$TAG" \
+gh release create "$TAG" --draft \
   "Spark.dmg#Spark.dmg" \
   --title "Spark Desktop v${VERSION}" \
   --notes "## Spark Desktop v${VERSION}
@@ -86,7 +89,7 @@ gh release upload "$TAG" "Spark.dmg#Spark.dmg" --clobber
 
 ## Step 6 — Report
 
-Print the release URL from `gh` output.
+Report the release URL and whether the DMG is on a draft or a published release.
 
 ## Notes
 

@@ -24,7 +24,7 @@ the integrated commit and is separate acceptance evidence.
   run in Python quality, so there is no duplicate Ubuntu persistence job.
 - `web-supply-chain.yml`: nested frontend manifest/lockfile and workflow changes.
 - `python-dependency-audit.yml`: dependency PRs, weekly schedule and manual runs.
-- `actionlint.yml`: workflow edits. Windows desktop beta packaging is manual.
+- `actionlint.yml`: workflow edits. The Linux and Windows package builds run only on manual dispatch.
 
 Keep meaningful failures blocking. Do not rerun an unchanged failure repeatedly,
 increase timeouts, remove assertions or narrow triggers just to obtain green CI.
@@ -143,9 +143,25 @@ toolchain, Visual Studio C++ Build Tools with a Windows SDK, and WebView2.
 Install `python -m pip install -e ".[web,pty,messaging,dev]"` in a Windows venv,
 then run `./scripts/build_desktop_windows.ps1`. Use the manual **Windows desktop
 beta** fallback for native worktree and packaged lifecycle validation or when a
-local Windows builder is unavailable. It retains the versioned unsigned NSIS
-installer for 30 days. Publishing a verified installer is a separate release
-step. Web/browser acceptance and installed-package acceptance are separate.
+local Windows builder is unavailable. It installs the generated NSIS package
+and checks launch, suspend and resume, chat reconnect, and restart. It retains
+the tested unsigned installer for 30 days.
+
+Run **Linux desktop release build** for the same candidate ref. It builds the
+x64 AppImage on Ubuntu 22.04, checks startup and restart, and retains the
+tested AppImage for 30 days. Both workflows read the package version from the
+desktop manifests. Check the run's source SHA before downloading an artifact.
+
+### Desktop release downloads
+
+Stage the verified assets on the draft `desktop-v<VERSION>` release. Use the
+public asset names `Spark.dmg`, `Spark.exe` (the Windows NSIS installer), and
+`Spark.AppImage`. Verify each file's SHA-256 digest against its tested artifact.
+Publish the release as latest after all three files are present. The product
+page uses the latest release for macOS and Windows, so a macOS-only release
+marked latest makes the Windows download fail. The Linux button currently
+uses a versioned URL. Update it when the new AppImage is public and verify the
+links on the live page.
 
 ## Replay and output-test isolation
 
