@@ -33,6 +33,7 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: src/spark_cli/web/src-tauri
+          cache-on-failure: true
 
       - name: Install Spark and build dependencies
         run: python -m pip install -e ".[web,pty,messaging,dev]"
@@ -48,7 +49,22 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $AppExe = Resolve-Path "src/spark_cli/web/src-tauri/target/release/spark.exe"
+          $Installer = Get-ChildItem "src/spark_cli/web/src-tauri/target/release/bundle/nsis" -Filter "*.exe"
+          if (@($Installer).Count -ne 1) {
+            throw "Expected one Windows installer"
+          }
+          $InstallDir = Join-Path $env:RUNNER_TEMP "spark-test-install"
+          $Install = Start-Process -FilePath $Installer.FullName -ArgumentList "/S", "/D=$InstallDir" -Wait -PassThru
+          if ($Install.ExitCode -ne 0) {
+            throw "Spark NSIS installer exited with code $($Install.ExitCode)"
+          }
+          $AppExe = Join-Path $InstallDir "spark.exe"
+          $Sidecar = Join-Path $InstallDir "spark-server/spark-server.exe"
+          foreach ($File in @($AppExe, $Sidecar)) {
+            if (-not (Test-Path -LiteralPath $File -PathType Leaf)) {
+              throw "Installer did not place $File"
+            }
+          }
           $SmokeHome = Join-Path $env:RUNNER_TEMP "spark-packaged-acceptance"
           New-Item $SmokeHome -ItemType Directory -Force | Out-Null
           $env:SPARK_HOME = $SmokeHome
@@ -56,9 +72,14 @@ jobs:
 
           function Wait-SparkDesktop {
             param([string]$PreviousInstance = "")
-            for ($Attempt = 0; $Attempt -lt 120; $Attempt++) {
+            $LastStatus = "No response"
+            for ($Attempt = 0; $Attempt -lt 30; $Attempt++) {
+              if ($Desktop.HasExited) {
+                throw "Spark.exe exited before startup with code $($Desktop.ExitCode)"
+              }
               try {
-                $Status = Invoke-RestMethod "http://127.0.0.1:9119/api/status" -TimeoutSec 2
+                $Status = Invoke-RestMethod "http://127.0.0.1:9119/api/status" -TimeoutSec 2 -NoProxy
+                $LastStatus = "desktop=$($Status.desktop), platform=$($Status.desktop_platform), instance=$($Status.server_instance_id)"
                 if (
                   $Status.desktop -eq $true -and
                   $Status.desktop_platform -eq "windows" -and
@@ -68,10 +89,11 @@ jobs:
                 }
               }
               catch {
-                Start-Sleep -Milliseconds 500
+                $LastStatus = $_.Exception.Message
               }
+              Start-Sleep -Milliseconds 500
             }
-            throw "Packaged Spark.exe did not expose a healthy Windows desktop backend"
+            throw "Packaged Spark.exe did not expose a healthy Windows desktop backend. Last response: $LastStatus"
           }
 
           Add-Type @"
@@ -110,10 +132,21 @@ jobs:
             return $Ids.ToArray()
           }
 
+          function Start-SparkDesktop {
+            param([string]$Label)
+            Start-Process -FilePath $AppExe -WorkingDirectory $InstallDir -PassThru `
+              -RedirectStandardOutput (Join-Path $SmokeHome "$Label-stdout.log") `
+              -RedirectStandardError (Join-Path $SmokeHome "$Label-stderr.log")
+          }
+
           $Desktop = $null
           try {
+            $Listener = Get-NetTCPConnection -LocalPort 9119 -State Listen -ErrorAction SilentlyContinue
+            if ($Listener) {
+              throw "Port 9119 was already in use before launching Spark (PID $($Listener.OwningProcess))"
+            }
             $LaunchWatch = [System.Diagnostics.Stopwatch]::StartNew()
-            $Desktop = Start-Process -FilePath $AppExe -PassThru
+            $Desktop = Start-SparkDesktop -Label launch
             $Before = Wait-SparkDesktop
             $LaunchWatch.Stop()
             Write-Host ("Packaged Windows launch-to-ready: {0:N3} seconds" -f $LaunchWatch.Elapsed.TotalSeconds)
@@ -153,7 +186,7 @@ jobs:
             taskkill /PID $Desktop.Id /T /F | Out-Null
             $Desktop.WaitForExit()
             $RelaunchWatch = [System.Diagnostics.Stopwatch]::StartNew()
-            $Desktop = Start-Process -FilePath $AppExe -PassThru
+            $Desktop = Start-SparkDesktop -Label relaunch
             $After = Wait-SparkDesktop -PreviousInstance $Before.server_instance_id
             $RelaunchWatch.Stop()
             Write-Host ("Packaged Windows relaunch-to-ready: {0:N3} seconds" -f $RelaunchWatch.Elapsed.TotalSeconds)
@@ -165,6 +198,16 @@ jobs:
               throw "Packaged Windows resume acceptance failed"
             }
           }
+          catch {
+            Get-Process -Name spark,spark-server -ErrorAction SilentlyContinue |
+              Select-Object Id, ProcessName, Path |
+              Format-Table -AutoSize
+            Get-WinEvent -FilterHashtable @{LogName = "Application"; StartTime = (Get-Date).AddMinutes(-5)} -ErrorAction SilentlyContinue |
+              Where-Object { $_.Message -match 'spark(-server)?\.exe' } |
+              Select-Object -First 5 TimeCreated, ProviderName, Message |
+              Format-List
+            throw
+          }
           finally {
             if ($Desktop -and -not $Desktop.HasExited) {
               try {
@@ -174,6 +217,10 @@ jobs:
                 Write-Host "Packaged desktop process tree already exited during cleanup"
               }
               $global:LASTEXITCODE = 0
+            }
+            Get-ChildItem $SmokeHome -Filter "*.log" | ForEach-Object {
+              Write-Host "--- $($_.Name) ---"
+              Get-Content $_.FullName -Tail 40
             }
             Remove-Item $SmokeHome -Recurse -Force -ErrorAction SilentlyContinue
           }
