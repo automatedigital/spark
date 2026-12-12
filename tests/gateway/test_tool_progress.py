@@ -86,40 +86,55 @@ async def test_failed_edit_sends_only_new_lines_and_disables_final_edit(monkeypa
 
 
 @pytest.mark.parametrize("stopped", [False, True])
-async def test_cancel_during_empty_poll_flushes_only_owned_progress(monkeypatch, stopped):
+@pytest.mark.parametrize("phase", ["during_throttle", "idle", "arrival"])
+async def test_throttled_progress_respects_ownership(monkeypatch, stopped, phase):
     progress = tool_progress.ToolProgress("all")
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="chat")
     adapter = ProgressCaptureAdapter()
-    idle = asyncio.Event()
+    paused = asyncio.Event()
+    owned = True
+    now = 10.0
     sleeps = []
 
     async def sleep(delay):
+        nonlocal now, owned
         sleeps.append(delay)
-        if len(sleeps) == 3:
-            idle.set()
-            await asyncio.Event().wait()
+        now += delay
+        if len(sleeps) == 2:  # First send's typing delay, then the edit throttle.
+            owned = not stopped
+            if phase == "arrival":
+                progress.callback("tool.started", "third")
+            if phase != "during_throttle":
+                return
+        elif len(sleeps) < 4:  # Let the sender reach the empty queue poll.
+            return
+        paused.set()
+        await asyncio.Event().wait()
 
     monkeypatch.setattr(
         tool_progress,
         "asyncio",
         SimpleNamespace(sleep=sleep, CancelledError=asyncio.CancelledError),
     )
-    monkeypatch.setattr(tool_progress, "time", SimpleNamespace(monotonic=lambda: 10))
+    monkeypatch.setattr(tool_progress, "time", SimpleNamespace(monotonic=lambda: now))
     for name in ["first", "second"]:
         progress.callback("tool.started", name)
-    owned = True
     task = asyncio.create_task(
         progress.deliver({source.platform: adapter}, source, None, owns_claim=lambda: owned)
     )
+    task.add_done_callback(lambda _: paused.set())
+    content = "⚙️ first...\n⚙️ second..."
+    if phase == "arrival":
+        content += "\n⚙️ third..."
+    expected = [] if stopped else [content]
     try:
-        await asyncio.wait_for(idle.wait(), 3)
-        assert sleeps == [0.3, 1.5, 0.3]
-        assert not adapter.edits
-        owned = not stopped
+        await asyncio.wait_for(paused.wait(), 3)
+        assert sleeps[:2] == pytest.approx([0.3, 1.2])
+        before_cancel = [] if phase == "during_throttle" else expected
+        assert [m["content"] for m in adapter.edits] == before_cancel
     finally:
         task.cancel()
         await task
 
     assert [m["content"] for m in adapter.sent] == ["⚙️ first..."]
-    expected = [] if stopped else ["⚙️ first...\n⚙️ second..."]
     assert [m["content"] for m in adapter.edits] == expected
