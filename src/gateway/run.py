@@ -8973,6 +8973,15 @@ class GatewayRunner:
                         if getattr(agent, "_gateway_worker_owner", None) is worker_owner:
                             agent._gateway_worker_owner = None
 
+        monitor = TurnMonitor(
+            session_key,
+            chat_id=source.chat_id,
+            metadata=_status_thread_metadata,
+            owns_claim=lambda: self._owns_session_claim(session_key, claim),
+            adapter=lambda: self.adapters.get(source.platform),
+            agent=lambda: agent_holder[0],
+        )
+
         # Start progress message sender if enabled
         progress_task = None
         if progress:
@@ -9007,56 +9016,9 @@ class GatewayRunner:
 
         tracking_task = asyncio.create_task(track_agent())
 
-        monitor = TurnMonitor(
-            session_key,
-            owns_claim=lambda: self._owns_session_claim(session_key, claim),
-            adapter=lambda: self.adapters.get(source.platform),
-            agent=lambda: agent_holder[0],
-        )
         interrupt_monitor = asyncio.create_task(monitor.watch_interrupts())
 
-        # Periodic "still working" notifications for long-running tasks.
-        # Fires every N seconds so the user knows the agent hasn't died.
-        # Config: agent.gateway_notify_interval in config.yaml, or
-        # SPARK_AGENT_NOTIFY_INTERVAL env var.  Default 600s (10 min).
-        # 0 = disable notifications.
-        _NOTIFY_INTERVAL_RAW = float(os.getenv("SPARK_AGENT_NOTIFY_INTERVAL", 600))
-        _NOTIFY_INTERVAL = _NOTIFY_INTERVAL_RAW if _NOTIFY_INTERVAL_RAW > 0 else None
-        _notify_start = time.time()
-
-        async def _notify_long_running():
-            if _NOTIFY_INTERVAL is None:
-                return  # Notifications disabled (gateway_notify_interval: 0)
-            _notify_adapter = self.adapters.get(source.platform)
-            if not _notify_adapter:
-                return
-            while True:
-                await asyncio.sleep(_NOTIFY_INTERVAL)
-                _elapsed_mins = int((time.time() - _notify_start) // 60)
-                # Include agent activity context if available.
-                _agent_ref = agent_holder[0]
-                _status_detail = ""
-                if _agent_ref and hasattr(_agent_ref, "get_activity_summary"):
-                    try:
-                        _a = _agent_ref.get_activity_summary()
-                        _parts = [f"iteration {_a['api_call_count']}/{_a['max_iterations']}"]
-                        if _a.get("current_tool"):
-                            _parts.append(f"running: {_a['current_tool']}")
-                        else:
-                            _parts.append(_a.get("last_activity_desc", ""))
-                        _status_detail = " — " + ", ".join(_parts)
-                    except Exception:
-                        logger.debug("Ignoring error in _notify_long_running()", exc_info=True)
-                try:
-                    await _notify_adapter.send(
-                        source.chat_id,
-                        f"⏳ Still working... ({_elapsed_mins} min elapsed{_status_detail})",
-                        metadata=_status_thread_metadata,
-                    )
-                except Exception as _ne:
-                    logger.debug("Long-running notification error: %s", _ne)
-
-        _notify_task = asyncio.create_task(_notify_long_running())
+        _notify_task = asyncio.create_task(monitor.notify_long_running())
 
         try:
             # Run in thread pool to not block.  Use an *inactivity*-based
@@ -9072,7 +9034,6 @@ class GatewayRunner:
             _agent_timeout = _agent_timeout_raw if _agent_timeout_raw > 0 else None
             _agent_warning_raw = float(os.getenv("SPARK_AGENT_TIMEOUT_WARNING", 900))
             _agent_warning = _agent_warning_raw if _agent_warning_raw > 0 else None
-            _warning_fired = False
             _executor_task = asyncio.create_task(_run_blocking(run_owned_sync))
 
             _inactivity_timeout = False
@@ -9083,38 +9044,11 @@ class GatewayRunner:
                 if done:
                     response = _executor_task.result()
                     break
-                if _agent_timeout is not None:
-                    # Agent still running — check inactivity.
-                    _agent_ref = agent_holder[0]
-                    _idle_secs = 0.0
-                    if _agent_ref and hasattr(_agent_ref, "get_activity_summary"):
-                        try:
-                            _act = _agent_ref.get_activity_summary()
-                            _idle_secs = _act.get("seconds_since_activity", 0.0)
-                        except Exception:
-                            logger.debug("Ignoring error in _run_agent()", exc_info=True)
-                    # Staged warning: fire once before escalating to full timeout.
-                    if (not _warning_fired and _agent_warning is not None
-                            and _idle_secs >= _agent_warning):
-                        _warning_fired = True
-                        _warn_adapter = self.adapters.get(source.platform)
-                        if _warn_adapter:
-                            _elapsed_warn = int(_agent_warning // 60) or 1
-                            _remaining_mins = int((_agent_timeout - _agent_warning) // 60) or 1
-                            try:
-                                await _warn_adapter.send(
-                                    source.chat_id,
-                                    f"⚠️ No activity for {_elapsed_warn} min. "
-                                    f"If the agent does not respond soon, it will "
-                                    f"be timed out in {_remaining_mins} min. "
-                                    f"You can continue waiting or use /reset.",
-                                    metadata=_status_thread_metadata,
-                                )
-                            except Exception as _warn_err:
-                                logger.debug("Inactivity warning send error: %s", _warn_err)
-                    if _idle_secs >= _agent_timeout:
-                        _inactivity_timeout = True
-                        break
+                if _agent_timeout is not None and await monitor.inactive(
+                    _agent_timeout, _agent_warning
+                ):
+                    _inactivity_timeout = True
+                    break
                 # Keep checking for interrupts even with no inactivity limit.
                 monitor.check_interrupt(backup=interrupt_monitor)
 
