@@ -124,11 +124,13 @@ class ToolProgress:
                 _now = time.monotonic()
                 _remaining = _PROGRESS_EDIT_INTERVAL - (_now - _last_edit_ts)
                 if _remaining > 0:
-                    # Wait out the throttle interval, then loop back to
-                    # drain any additional queued messages before sending
-                    # a single batched edit.
                     await asyncio.sleep(_remaining)
-                    continue
+                    if not owns_claim():
+                        return
+                    # Include the next queued line in the edit, if any.
+                    # Otherwise the buffered line is ready to send now.
+                    if can_edit and not self._queue.empty():
+                        continue
 
                 if can_edit and progress_msg_id is not None:
                     # Try to edit the existing progress message
