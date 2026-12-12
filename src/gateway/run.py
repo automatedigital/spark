@@ -8973,11 +8973,14 @@ class GatewayRunner:
                         if getattr(agent, "_gateway_worker_owner", None) is worker_owner:
                             agent._gateway_worker_owner = None
 
+        def owns_claim() -> bool:
+            return self._owns_session_claim(session_key, claim)
+
         monitor = TurnMonitor(
             session_key,
             chat_id=source.chat_id,
             metadata=_status_thread_metadata,
-            owns_claim=lambda: self._owns_session_claim(session_key, claim),
+            owns_claim=owns_claim,
             adapter=lambda: self.adapters.get(source.platform),
             agent=lambda: agent_holder[0],
         )
@@ -8986,7 +8989,7 @@ class GatewayRunner:
         progress_task = None
         if progress:
             progress_task = asyncio.create_task(
-                progress.deliver(self.adapters, source, _progress_metadata)
+                progress.deliver(self.adapters, source, _progress_metadata, owns_claim=owns_claim)
             )
 
         # Start stream consumer task — polls for consumer creation since it

@@ -35,7 +35,9 @@ async def test_cancel_drains_queued_lines_in_order(mode, expected):
 
     adapter = Adapter()
     progress.callback("tool.started", "first", "a")
-    task = asyncio.create_task(progress.deliver({source.platform: adapter}, source, None))
+    task = asyncio.create_task(
+        progress.deliver({source.platform: adapter}, source, None, owns_claim=lambda: True)
+    )
     try:
         await asyncio.wait_for(typing.wait(), 3)
         progress.callback("tool.completed", "ignored")
@@ -70,7 +72,9 @@ async def test_failed_edit_sends_only_new_lines_and_disables_final_edit(monkeypa
     adapter = Adapter()
     for name in ["first", "second", "third"]:
         progress.callback("tool.started", name)
-    task = asyncio.create_task(progress.deliver({source.platform: adapter}, source, None))
+    task = asyncio.create_task(
+        progress.deliver({source.platform: adapter}, source, None, owns_claim=lambda: True)
+    )
     try:
         await asyncio.wait_for(sent.wait(), 3)
     finally:
@@ -81,7 +85,8 @@ async def test_failed_edit_sends_only_new_lines_and_disables_final_edit(monkeypa
     assert [m["content"] for m in adapter.sent] == ["⚙️ first...", "⚙️ second...", "⚙️ third..."]
 
 
-async def test_cancel_during_empty_poll_flushes_throttled_line(monkeypatch):
+@pytest.mark.parametrize("stopped", [False, True])
+async def test_cancel_during_empty_poll_flushes_only_owned_progress(monkeypatch, stopped):
     progress = tool_progress.ToolProgress("all")
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="chat")
     adapter = ProgressCaptureAdapter()
@@ -102,14 +107,19 @@ async def test_cancel_during_empty_poll_flushes_throttled_line(monkeypatch):
     monkeypatch.setattr(tool_progress, "time", SimpleNamespace(monotonic=lambda: 10))
     for name in ["first", "second"]:
         progress.callback("tool.started", name)
-    task = asyncio.create_task(progress.deliver({source.platform: adapter}, source, None))
+    owned = True
+    task = asyncio.create_task(
+        progress.deliver({source.platform: adapter}, source, None, owns_claim=lambda: owned)
+    )
     try:
         await asyncio.wait_for(idle.wait(), 3)
         assert sleeps == [0.3, 1.5, 0.3]
         assert not adapter.edits
+        owned = not stopped
     finally:
         task.cancel()
         await task
 
     assert [m["content"] for m in adapter.sent] == ["⚙️ first..."]
-    assert [m["content"] for m in adapter.edits] == ["⚙️ first...\n⚙️ second..."]
+    expected = [] if stopped else ["⚙️ first...\n⚙️ second..."]
+    assert [m["content"] for m in adapter.edits] == expected
