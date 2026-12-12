@@ -5,7 +5,7 @@ import json
 import logging
 import queue
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
 from gateway.config import Platform
 from gateway.platforms.base import BasePlatformAdapter
@@ -81,6 +81,8 @@ class ToolProgress:
         adapters: Mapping[Platform, BasePlatformAdapter],
         source: SessionSource,
         metadata: dict[str, str] | None,
+        *,
+        owns_claim: Callable[[], bool],
     ) -> None:
         adapter = adapters.get(source.platform)
         if not adapter:
@@ -103,9 +105,17 @@ class ToolProgress:
         _last_edit_ts = 0.0  # Throttle edits to avoid Telegram flood control
         _PROGRESS_EDIT_INTERVAL = 1.5  # Minimum seconds between edits
 
-        while True:
+        pending_edit = False
+        while owns_claim():
             try:
-                msg = self._consume(progress_lines)
+                # Keep the idle wait inside the cancellation boundary. A
+                # throttled line can already be buffered with an empty queue.
+                try:
+                    msg = self._consume(progress_lines)
+                except queue.Empty:
+                    await asyncio.sleep(0.3)
+                    continue
+                pending_edit = True
 
                 # Throttle edits: batch rapid tool updates into fewer
                 # API calls to avoid hitting Telegram flood control.
@@ -139,6 +149,8 @@ class ToolProgress:
                                 adapter.name,
                             )
                         can_edit = False
+                        if not owns_claim():
+                            return
                         await adapter.send(chat_id=source.chat_id, content=msg, metadata=metadata)
                 else:
                     if can_edit:
@@ -155,23 +167,28 @@ class ToolProgress:
                     if result.success and result.message_id:
                         progress_msg_id = result.message_id
 
+                pending_edit = False
                 _last_edit_ts = time.monotonic()
 
                 # Restore typing indicator
                 await asyncio.sleep(0.3)
-                await adapter.send_typing(source.chat_id, metadata=metadata)
+                if owns_claim():
+                    await adapter.send_typing(source.chat_id, metadata=metadata)
 
-            except queue.Empty:
-                await asyncio.sleep(0.3)
             except asyncio.CancelledError:
+                # Both completion and Stop cancel this task. Only an owned turn
+                # may flush queued progress to the original message.
+                if not owns_claim():
+                    return
                 # Drain remaining queued messages
                 while not self._queue.empty():
                     try:
                         self._consume(progress_lines)
+                        pending_edit = True
                     except Exception:
                         break
                 # Final edit with all remaining tools (only if editing works)
-                if can_edit and progress_lines and progress_msg_id:
+                if pending_edit and can_edit and progress_lines and progress_msg_id:
                     full_text = "\n".join(progress_lines)
                     try:
                         await adapter.edit_message(

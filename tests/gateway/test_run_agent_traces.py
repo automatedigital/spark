@@ -172,6 +172,8 @@ async def test_run_agent_trace(gateway, approval_hooks, monkeypatch, case):
             )
             expected.append(("send", ANSWER + " ▉"))
             if case == "stop":
+                # A queued tool must not repaint progress after Stop retires the claim.
+                parent.tool_progress_callback("tool.started", "buffered_tool")
                 await g.adapter.inbound_text("/stop")
                 expected.append(("send", STOPPED))
             else:
