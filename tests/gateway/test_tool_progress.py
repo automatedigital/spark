@@ -79,3 +79,37 @@ async def test_failed_edit_sends_only_new_lines_and_disables_final_edit(monkeypa
 
     assert adapter.edits == ["⚙️ first...\n⚙️ second..."]
     assert [m["content"] for m in adapter.sent] == ["⚙️ first...", "⚙️ second...", "⚙️ third..."]
+
+
+async def test_cancel_during_empty_poll_flushes_throttled_line(monkeypatch):
+    progress = tool_progress.ToolProgress("all")
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="chat")
+    adapter = ProgressCaptureAdapter()
+    idle = asyncio.Event()
+    sleeps = []
+
+    async def sleep(delay):
+        sleeps.append(delay)
+        if len(sleeps) == 3:
+            idle.set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(
+        tool_progress,
+        "asyncio",
+        SimpleNamespace(sleep=sleep, CancelledError=asyncio.CancelledError),
+    )
+    monkeypatch.setattr(tool_progress, "time", SimpleNamespace(monotonic=lambda: 10))
+    for name in ["first", "second"]:
+        progress.callback("tool.started", name)
+    task = asyncio.create_task(progress.deliver({source.platform: adapter}, source, None))
+    try:
+        await asyncio.wait_for(idle.wait(), 3)
+        assert sleeps == [0.3, 1.5, 0.3]
+        assert not adapter.edits
+    finally:
+        task.cancel()
+        await task
+
+    assert [m["content"] for m in adapter.sent] == ["⚙️ first..."]
+    assert [m["content"] for m in adapter.edits] == ["⚙️ first...\n⚙️ second..."]
