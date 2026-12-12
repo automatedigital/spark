@@ -11,13 +11,17 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from core.spark_constants import get_spark_home
+from core.utils import atomic_json_write
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}\Z")
 _COMMIT = re.compile(r"[a-fA-F0-9]{4,64}\Z")
@@ -38,6 +42,8 @@ class SubagentWorktree:
     active: bool = True
     setup_status: str = "not_requested"
     setup_error: str | None = None
+    # Legacy records were first published only after a successful Git add.
+    creation_status: str = "ready"
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -50,7 +56,7 @@ def _identity(run_id: str) -> str:
 
 
 def _root() -> Path:
-    return get_spark_home() / "subagent-worktrees"
+    return get_spark_home().resolve() / "subagent-worktrees"
 
 
 def _metadata_path(run_id: str) -> Path:
@@ -78,21 +84,27 @@ def _git(directory: str | Path, *args: str) -> str:
 
 
 def _save(record: SubagentWorktree) -> None:
-    target = _metadata_path(record.run_id)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    # Only the worker owning this unique run ID writes its metadata.
-    temporary = target.with_suffix(".tmp")
-    temporary.write_text(json.dumps(record.as_dict(), indent=2) + "\n")
-    temporary.replace(target)
+    atomic_json_write(_metadata_path(record.run_id), record.as_dict())
 
 
-def _mutate_worktree(repository: str, *args: str) -> None:
-    # Git inspects other worktree registrations while adding/removing one.
-    # Serialize mutations across threads, processes, profiles and linked roots
-    # so it never reads another add's partially written commondir file.
-    common = Path(_git(repository, "rev-parse", "--path-format=absolute", "--git-common-dir"))
-    with (common / "spark-subagent-worktree.lock").open("a+b") as lock:
-        if os.name == "nt":
+def _persist(record: SubagentWorktree) -> None:
+    try:
+        _save(record)
+    except OSError as exc:
+        detail = (
+            "Git add not started" if record.creation_status == "creating" else "Worktree retained"
+        )
+        raise WorktreeIsolationError(
+            f"{detail} at {record.path}; metadata save failed: {exc}"
+        ) from exc
+
+
+@contextmanager
+def _file_lock(path: Path) -> Iterator[None]:
+    if path.is_symlink():
+        raise WorktreeIsolationError("Unexpected worktree lock symlink")
+    with path.open("a+b") as lock:
+        if sys.platform == "win32":
             import msvcrt
 
             if lock.tell() == 0:
@@ -104,7 +116,7 @@ def _mutate_worktree(repository: str, *args: str) -> None:
         deadline = time.monotonic() + _GIT_TIMEOUT
         while True:
             try:
-                if os.name == "nt":
+                if sys.platform == "win32":
                     lock.seek(0)
                     msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
                 else:
@@ -112,21 +124,40 @@ def _mutate_worktree(repository: str, *args: str) -> None:
                 break
             except OSError as exc:
                 if time.monotonic() >= deadline:
-                    raise WorktreeIsolationError("Timed out waiting for repository worktree lock") from exc
+                    raise WorktreeIsolationError("Timed out waiting for worktree lock") from exc
                 time.sleep(0.01)
         try:
-            _git(repository, "worktree", *args)
+            yield
         finally:
-            if os.name == "nt":
+            if sys.platform == "win32":
                 lock.seek(0)
                 msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
             else:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
+def _repository_lock(repository: str):
+    # Git reads other checkout registrations during add/remove. Serialize across
+    # profiles and linked roots, including the checks just before removal.
+    common = Path(_git(repository, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    return _file_lock(common / "spark-subagent-worktree.lock")
+
+
+def _run_lock(run_id: str):
+    # A profile can receive the same run ID from two different repositories.
+    target = _metadata_path(run_id)
+    if target.parent.is_symlink():
+        raise WorktreeIsolationError("Unexpected worktree storage symlink")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    return _file_lock(target.with_suffix(".lock"))
+
+
 def get_subagent_worktree(run_id: str) -> SubagentWorktree | None:
     try:
-        value = json.loads(_metadata_path(run_id).read_text())
+        target = _metadata_path(run_id)
+        if target.is_symlink():
+            raise WorktreeIsolationError("Worktree metadata is a symlink; retain for inspection")
+        value = json.loads(target.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
     except (OSError, ValueError) as exc:
@@ -135,6 +166,11 @@ def get_subagent_worktree(run_id: str) -> SubagentWorktree | None:
         record = SubagentWorktree(**value)
     except (TypeError, ValueError) as exc:
         raise WorktreeIsolationError("Invalid worktree metadata; retain for inspection") from exc
+    if not isinstance(record.active, bool) or not all(
+        isinstance(field, str)
+        for field in (record.repository, record.path, record.branch, record.base_commit)
+    ):
+        raise WorktreeIsolationError("Invalid worktree metadata; retain for inspection")
     if record.run_id != run_id:
         raise WorktreeIsolationError("Worktree ownership mismatch")
     return record
@@ -197,70 +233,178 @@ def create_subagent_worktree(
     branch = f"feat/subagent-{run_id}"
     checkout = _root() / "checkouts" / run_id
     metadata = _metadata_path(run_id)
-    if metadata.exists() or checkout.exists():
-        raise WorktreeIsolationError("Worktree run already exists; inspect it instead of overwriting")
     if setup_commands is not None and (
         not isinstance(setup_commands, list)
-        or any(not isinstance(command, list) or not command
-               or any(not isinstance(arg, str) or not arg or "\x00" in arg for arg in command)
-               for command in setup_commands)
+        or any(
+            not isinstance(command, list)
+            or not command
+            or any(not isinstance(arg, str) or not arg or "\x00" in arg for arg in command)
+            for command in setup_commands
+        )
     ):
         raise WorktreeIsolationError("Setup commands must be non-empty argv lists")
-    checkout.parent.mkdir(parents=True, exist_ok=True)
-    _mutate_worktree(repository, "add", "-b", branch, str(checkout), commit)
-    record = SubagentWorktree(run_id, repository, commit, branch, str(checkout))
+    record = SubagentWorktree(
+        run_id, repository, commit, branch, str(checkout), creation_status="creating"
+    )
+    with _run_lock(run_id):
+        if os.path.lexists(metadata) or os.path.lexists(checkout):
+            raise WorktreeIsolationError(
+                "Worktree run already exists; inspect it instead of overwriting"
+            )
+        checkout.parent.mkdir(parents=True, exist_ok=True)
+        if checkout.parent.is_symlink():
+            raise WorktreeIsolationError("Unexpected worktree storage symlink")
+        # Reserve before Git can leave any side effects. Only this creator can
+        # advance an incomplete record. A restart must never replay Git or setup.
+        _persist(record)
     try:
-        _save(record)
-    except OSError as exc:
-        raise WorktreeIsolationError(f"Worktree retained at {checkout}; metadata save failed: {exc}") from exc
+        with _repository_lock(repository):
+            _git(repository, "worktree", "add", "-b", branch, str(checkout), commit)
+    except (OSError, WorktreeIsolationError) as exc:
+        _persist(replace(record, creation_status="failed"))
+        raise WorktreeIsolationError(f"Worktree add failed at {checkout}: {exc}") from exc
+    record = replace(
+        record,
+        creation_status="ready",
+        setup_status="running" if setup_commands else "not_requested",
+    )
+    _persist(record)
     if not setup_commands:
         return record
     for command in setup_commands:
         try:
             _run_setup(command, checkout, max(1, min(setup_timeout, 600)))
         except (OSError, subprocess.TimeoutExpired, WorktreeIsolationError) as exc:
-            failed = replace(record, active=False, setup_status="failed", setup_error=str(exc)[:2000])
-            _save(failed)
-            raise WorktreeIsolationError(f"Setup failed; worktree retained at {checkout}: {exc}") from exc
+            failed = replace(
+                record, active=False, setup_status="failed", setup_error=str(exc)[:2000]
+            )
+            _persist(failed)
+            raise WorktreeIsolationError(
+                f"Setup failed; worktree retained at {checkout}: {exc}"
+            ) from exc
     record = replace(record, setup_status="completed")
-    _save(record)
+    _persist(record)
     return record
+
+
+def _incomplete(record: SubagentWorktree) -> bool:
+    return record.creation_status != "ready" or record.setup_status not in (
+        "not_requested",
+        "completed",
+        "failed",
+    )
 
 
 def finish_subagent_worktree(run_id: str) -> SubagentWorktree:
     """Mark terminal ownership only after the child and its tools have stopped."""
-    record = get_subagent_worktree(run_id)
-    if record is None:
-        raise WorktreeIsolationError("Worktree metadata not found")
-    record = replace(record, active=False)
-    _save(record)
-    return record
+    with _run_lock(run_id):
+        record = get_subagent_worktree(run_id)
+        if record is None:
+            raise WorktreeIsolationError("Worktree metadata not found")
+        if _incomplete(record):
+            raise WorktreeIsolationError("Worktree creation incomplete; retain for inspection")
+        record = replace(record, active=False)
+        _persist(record)
+        return record
+
+
+def _inspection_reason(record: SubagentWorktree) -> str | None:
+    """Read Git's registration and checkout independently, without refreshing the index."""
+    checkout = _root() / "checkouts" / record.run_id
+    if (
+        Path(record.path) != checkout
+        or checkout.resolve() != checkout
+        or record.branch != f"feat/subagent-{record.run_id}"
+        or not Path(record.repository).is_absolute()
+    ):
+        return "ownership_mismatch"
+    if not checkout.is_dir():
+        return "missing"
+    entries = _git(record.repository, "worktree", "list", "--porcelain", "-z").split("\0\0")
+    entry = next(
+        (e.split("\0") for e in entries if e.startswith(f"worktree {checkout.as_posix()}\0")), None
+    )
+    if not entry or not (checkout / ".git").is_file() or (checkout / ".git").is_symlink():
+        return "ownership_mismatch"
+    if f"branch refs/heads/{record.branch}" not in entry:
+        return "branch_changed"
+    for root in (record.repository, record.path):
+        if Path(_git(root, "rev-parse", "--show-toplevel")).resolve() != Path(root):
+            return "ownership_mismatch"
+    common = ("rev-parse", "--path-format=absolute", "--git-common-dir")
+    if Path(_git(checkout, *common)).resolve() != Path(_git(record.repository, *common)).resolve():
+        return "ownership_mismatch"
+    if _git(checkout, "symbolic-ref", "HEAD") != f"refs/heads/{record.branch}":
+        return "branch_changed"
+    if (
+        f"HEAD {record.base_commit}" not in entry
+        or _git(checkout, "rev-parse", "HEAD") != record.base_commit
+    ):
+        return "committed"
+    if _git(
+        checkout,
+        "--no-optional-locks",
+        "status",
+        "--porcelain",
+        "--untracked-files=all",
+        "--ignored",
+    ):
+        return "dirty"
+    return None
+
+
+def list_retained_worktrees() -> list[dict[str, Any]]:
+    """Read-only recovery report for incomplete creation, failed setup and orphan paths.
+
+    A matching Git registration does not prove the creator stopped or setup finished.
+    Never adopt a checkout, advance metadata, or repeat setup during discovery.
+    """
+    root = _root()
+    ids = {p.stem for p in root.glob("*.json")} | {p.name for p in (root / "checkouts").glob("*")}
+    results: list[dict[str, Any]] = []
+    for run_id in sorted(ids):
+        if not _ID.fullmatch(run_id):
+            continue
+        try:
+            record = get_subagent_worktree(run_id)
+            if record is None:
+                results.append(
+                    {
+                        "run_id": run_id,
+                        "path": str(root / "checkouts" / run_id),
+                        "reason": "unowned",
+                    }
+                )
+                continue
+            if not _incomplete(record) and record.setup_status != "failed":
+                continue
+            reason = _inspection_reason(record)
+            if reason is None:
+                reason = "setup_failed" if record.setup_status == "failed" else "incomplete"
+            results.append({"worktree": record.as_dict(), "reason": reason})
+        except (WorktreeIsolationError, OSError, ValueError) as exc:
+            results.append({"run_id": run_id, "reason": "inspection_failed", "error": str(exc)})
+    return results
 
 
 def cleanup_subagent_worktree(run_id: str) -> dict[str, Any]:
-    """Explicitly remove only a proven inactive, unchanged, uncommitted checkout.
-
-    Never force removal. Keep the branch as an audit pointer even after cleanup;
-    a separate deliberate Git action can prune branches. Unknown state is retained.
-    """
-    record = get_subagent_worktree(run_id)
-    if record is None:
-        return {"removed": False, "reason": "not_found"}
-    if record.active:
-        return {"removed": False, "reason": "active", "worktree": record.as_dict()}
-    expected_path = (_root() / "checkouts" / _identity(run_id)).resolve()
-    if Path(record.path).resolve() != expected_path or record.branch != f"feat/subagent-{run_id}":
-        return {"removed": False, "reason": "ownership_mismatch"}
-    try:
-        # Include ignored files: a venv/build output may still be useful work.
-        if _git(record.path, "status", "--porcelain", "--untracked-files=all", "--ignored"):
-            return {"removed": False, "reason": "dirty", "worktree": record.as_dict()}
-        if _git(record.path, "rev-parse", "HEAD") != record.base_commit:
-            return {"removed": False, "reason": "committed", "worktree": record.as_dict()}
-        if _git(record.path, "symbolic-ref", "--short", "HEAD") != record.branch:
-            return {"removed": False, "reason": "branch_changed", "worktree": record.as_dict()}
-        _mutate_worktree(record.repository, "remove", record.path)
-    except WorktreeIsolationError as exc:
-        return {"removed": False, "reason": "inspection_failed", "error": str(exc)}
-    _metadata_path(run_id).unlink()
-    return {"removed": True, "branch": record.branch, "base_commit": record.base_commit}
+    """Remove only an inactive, unchanged checkout. Never force removal or delete its branch."""
+    with _run_lock(run_id):
+        record = get_subagent_worktree(run_id)
+        if record is None:
+            unowned = os.path.lexists(_root() / "checkouts" / run_id)
+            return {"removed": False, "reason": "unowned" if unowned else "not_found"}
+        if _incomplete(record):
+            return {"removed": False, "reason": "incomplete", "worktree": record.as_dict()}
+        if record.active:
+            return {"removed": False, "reason": "active", "worktree": record.as_dict()}
+        try:
+            with _repository_lock(record.repository):
+                reason = _inspection_reason(record)
+                if reason:
+                    return {"removed": False, "reason": reason, "worktree": record.as_dict()}
+                _git(record.repository, "worktree", "remove", record.path)
+        except (WorktreeIsolationError, OSError, ValueError) as exc:
+            return {"removed": False, "reason": "inspection_failed", "error": str(exc)}
+        _metadata_path(run_id).unlink()
+        return {"removed": True, "branch": record.branch, "base_commit": record.base_commit}

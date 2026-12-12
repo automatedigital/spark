@@ -9,12 +9,14 @@ from pathlib import Path
 import pytest
 
 from core.spark_constants import get_spark_home
+from tools import subagent_worktree as worktrees
 from tools.subagent_worktree import (
     WorktreeIsolationError,
     cleanup_subagent_worktree,
     create_subagent_worktree,
     finish_subagent_worktree,
     get_subagent_worktree,
+    list_retained_worktrees,
 )
 
 
@@ -188,3 +190,219 @@ def test_setup_timeout_retains_metadata_and_partial_output(repo):
     assert record.setup_status == "failed"
     assert (Path(record.path) / "partial").read_text() == "kept"
     assert cleanup_subagent_worktree(record.run_id)["reason"] == "dirty"
+
+
+def test_failed_save_after_git_add_is_discoverable_on_restart(repo, monkeypatch):
+    checkout = get_spark_home() / "subagent-worktrees/checkouts/interrupted"
+    save = worktrees._save
+
+    def fail_after_add(record):
+        if checkout.exists():
+            raise OSError("simulated disk full")
+        save(record)
+
+    monkeypatch.setattr(worktrees, "_save", fail_after_add)
+    with pytest.raises(WorktreeIsolationError, match="metadata save failed"):
+        create_subagent_worktree(repo, "interrupted")
+
+    assert str(checkout) in git(repo, "worktree", "list", "--porcelain")
+    assert git(repo, "status", "--porcelain") == ""
+    with pytest.raises(WorktreeIsolationError, match="already exists"):
+        create_subagent_worktree(repo, "interrupted")
+    result = cleanup_subagent_worktree("interrupted")
+    assert result["removed"] is False
+    assert result["reason"] == "incomplete"
+    record = get_subagent_worktree("interrupted")
+    assert record.path == str(checkout)
+    assert record.repository == str(repo.resolve())
+    assert record.branch == "feat/subagent-interrupted"
+    assert record.base_commit == git(repo, "rev-parse", "HEAD")
+    assert record.creation_status == "creating"
+    with pytest.raises(WorktreeIsolationError, match="incomplete"):
+        finish_subagent_worktree("interrupted")
+    reopened = subprocess.check_output(
+        [
+            sys.executable,
+            "-c",
+            "import json; from tools.subagent_worktree import list_retained_worktrees; "
+            "print(json.dumps(list_retained_worktrees()))",
+        ],
+        text=True,
+    )
+    assert json.loads(reopened) == [{"worktree": record.as_dict(), "reason": "incomplete"}]
+    assert checkout.is_dir()
+
+
+def test_failed_reservation_never_runs_git_add(repo, monkeypatch):
+    before = git(repo, "worktree", "list", "--porcelain")
+
+    def fail(record):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(worktrees, "_save", fail)
+    with pytest.raises(WorktreeIsolationError, match="Git add not started"):
+        create_subagent_worktree(repo, "disk-full")
+    assert git(repo, "worktree", "list", "--porcelain") == before
+    assert not git(repo, "branch", "--list", "feat/subagent-disk-full")
+    assert list_retained_worktrees() == []
+
+
+def test_interrupted_before_add_and_rejected_branch_remain_distinct(repo, monkeypatch):
+    def interrupt(*args):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worktrees, "_repository_lock", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            create_subagent_worktree(repo, "before")
+    git(repo, "branch", "feat/subagent-collision")
+    with pytest.raises(WorktreeIsolationError):
+        create_subagent_worktree(repo, "collision")
+    assert get_subagent_worktree("before").creation_status == "creating"
+    assert get_subagent_worktree("collision").creation_status == "failed"
+    assert [item["reason"] for item in list_retained_worktrees()] == ["missing", "missing"]
+    for run_id in ("before", "collision"):
+        assert cleanup_subagent_worktree(run_id)["reason"] == "incomplete"
+        with pytest.raises(WorktreeIsolationError, match="already exists"):
+            create_subagent_worktree(repo, run_id)
+    assert git(repo, "rev-parse", "feat/subagent-collision") == git(repo, "rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ("ignored", "dirty"),
+        ("tracked", "dirty"),
+        ("commit", "committed"),
+        ("branch", "branch_changed"),
+        ("moved", "missing"),
+        ("replacement", "ownership_mismatch"),
+        ("clean", "incomplete"),
+    ],
+)
+def test_interrupted_setup_discovery_is_read_only(repo, monkeypatch, tmp_path, change, reason):
+    def interrupt(command, directory, timeout):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(worktrees, "_run_setup", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        create_subagent_worktree(repo, "child", setup_commands=[["unused"]])
+    record = get_subagent_worktree("child")
+    assert record.setup_status == "running"
+    checkout = Path(record.path)
+    retained = checkout
+    if change == "ignored":
+        exclude = repo / ".git/info/exclude"
+        with exclude.open("a") as stream:
+            stream.write("\nprecious.txt\n")
+        (checkout / "precious.txt").write_text("ignored work")
+        assert git(checkout, "status", "--porcelain") == ""
+    elif change in ("tracked", "commit"):
+        (checkout / "same.txt").write_text("child work")
+        if change == "commit":
+            git(checkout, "commit", "-qam", "keep this commit")
+    elif change == "branch":
+        git(checkout, "switch", "-qc", "feat/changed")
+    elif change in ("moved", "replacement"):
+        retained = checkout.rename(tmp_path / "moved")
+        if change == "replacement":
+            checkout.mkdir()
+            (checkout / "unknown").write_text("unowned")
+    registrations = git(repo, "worktree", "list", "--porcelain")
+    metadata = get_spark_home() / "subagent-worktrees/child.json"
+    before = metadata.read_bytes()
+    assert list_retained_worktrees() == [{"worktree": record.as_dict(), "reason": reason}]
+    with pytest.raises(WorktreeIsolationError, match="incomplete"):
+        finish_subagent_worktree("child")
+    assert cleanup_subagent_worktree("child")["removed"] is False
+    assert metadata.read_bytes() == before
+    assert registrations == git(repo, "worktree", "list", "--porcelain")
+    assert retained.is_dir()
+    if change == "ignored":
+        assert (checkout / "precious.txt").read_text() == "ignored work"
+    if change in ("tracked", "commit"):
+        assert (checkout / "same.txt").read_text() == "child work"
+    if change == "replacement":
+        assert (checkout / "unknown").read_text() == "unowned"
+
+
+def test_final_save_failure_keeps_setup_evidence_and_never_replays(repo, monkeypatch):
+    save = worktrees._save
+
+    def fail_completed(record):
+        if record.setup_status == "completed":
+            raise OSError("disk full")
+        save(record)
+
+    monkeypatch.setattr(worktrees, "_save", fail_completed)
+    setup = [[sys.executable, "-c", "open('output', 'a').write('once')"]]
+    with pytest.raises(WorktreeIsolationError, match="metadata save failed"):
+        create_subagent_worktree(repo, "final", setup_commands=setup)
+    record = get_subagent_worktree("final")
+    assert record.setup_status == "running"
+    assert list_retained_worktrees()[0]["reason"] == "dirty"
+    with pytest.raises(WorktreeIsolationError, match="already exists"):
+        create_subagent_worktree(repo, "final", setup_commands=setup)
+    assert cleanup_subagent_worktree("final")["reason"] == "incomplete"
+    assert (Path(record.path) / "output").read_text() == "once"
+
+
+def test_legacy_orphan_is_visible_but_never_adopted(repo):
+    record = create_subagent_worktree(repo, "orphan")
+    (get_spark_home() / "subagent-worktrees/orphan.json").unlink()
+    assert list_retained_worktrees() == [
+        {"run_id": "orphan", "path": record.path, "reason": "unowned"}
+    ]
+    assert cleanup_subagent_worktree("orphan")["reason"] == "unowned"
+    with pytest.raises(WorktreeIsolationError, match="already exists"):
+        create_subagent_worktree(repo, "orphan")
+    assert Path(record.path).is_dir()
+
+
+def test_concurrent_same_run_across_repositories_has_one_owner(repo, tmp_path):
+    other = tmp_path / "other"
+    git(repo, "clone", "-q", "--local", str(repo), str(other))
+
+    def create(parent):
+        try:
+            return create_subagent_worktree(parent, "duplicate")
+        except WorktreeIsolationError as exc:
+            assert "already exists" in str(exc)
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        owners = [owner for owner in pool.map(create, [repo, other]) if owner]
+    assert owners == [get_subagent_worktree("duplicate")]
+    loser = other if owners[0].repository == str(repo) else repo
+    assert not git(loser, "branch", "--list", owners[0].branch)
+    assert cleanup_subagent_worktree("duplicate")["reason"] == "active"
+
+
+def test_cleanup_preserves_ignored_files_and_missing_legacy_checkout(repo, tmp_path):
+    record = create_subagent_worktree(repo, "legacy")
+    metadata = get_spark_home() / "subagent-worktrees/legacy.json"
+    legacy = record.as_dict()
+    del legacy["creation_status"]
+    metadata.write_text(json.dumps(legacy))
+    finish_subagent_worktree("legacy")
+    with (repo / ".git/info/exclude").open("a") as stream:
+        stream.write("\nprecious.txt\n")
+    checkout = Path(record.path)
+    (checkout / "precious.txt").write_text("ignored work")
+    assert cleanup_subagent_worktree("legacy")["reason"] == "dirty"
+    moved = checkout.rename(tmp_path / "moved")
+    assert cleanup_subagent_worktree("legacy")["reason"] == "missing"
+    assert metadata.exists()
+    assert (moved / "precious.txt").read_text() == "ignored work"
+
+
+def test_cleanup_refuses_foreign_checkout_with_same_branch_and_commit(repo, tmp_path):
+    record = create_subagent_worktree(repo, "foreign")
+    finish_subagent_worktree("foreign")
+    moved = Path(record.path).rename(tmp_path / "moved")
+    other = tmp_path / "other"
+    git(repo, "clone", "-q", "--local", str(repo), str(other))
+    git(other, "worktree", "add", "-b", record.branch, record.path, record.base_commit)
+    assert cleanup_subagent_worktree("foreign")["reason"] == "ownership_mismatch"
+    assert moved.is_dir() and Path(record.path).is_dir()
+    assert get_subagent_worktree("foreign") is not None
