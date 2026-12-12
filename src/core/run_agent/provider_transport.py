@@ -501,6 +501,10 @@ class _ProviderTransportMixin:
             reasoning_parts: list = []
             usage_obj = None
             for chunk in stream:
+                # A blocked read can resume after the turn cleared the agent's
+                # interrupt flag. Only this request's retirement is permanent.
+                if request_retired.is_set():
+                    raise InterruptedError("Stream request retired during read")
                 last_chunk_time["t"] = time.time()
                 self._touch_activity("receiving stream response")
 
@@ -674,6 +678,8 @@ class _ProviderTransportMixin:
             # Use the Anthropic SDK's streaming context manager
             with self._anthropic_client.messages.stream(**api_kwargs) as stream:
                 for event in stream:
+                    if request_retired.is_set():
+                        raise InterruptedError("Stream request retired during read")
                     # Update stale-stream timer on every event so the
                     # outer poll loop knows data is flowing.  Without
                     # this, the detector kills healthy long-running
