@@ -138,3 +138,80 @@ async def test_throttled_progress_respects_ownership(monkeypatch, stopped, phase
 
     assert [m["content"] for m in adapter.sent] == ["⚙️ first..."]
     assert [m["content"] for m in adapter.edits] == expected
+
+
+@pytest.mark.parametrize(
+    "phase", ["normal", "repeat", "cancel", "replaced", "fallback_cancel", "sending"]
+)
+async def test_failed_batch_delivers_only_changed_lines(monkeypatch, phase):
+    progress = tool_progress.ToolProgress("all")
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="chat")
+    metadata = {"thread_id": "topic"}
+    paused = asyncio.Event()
+    owned = True
+    now = 10.0
+
+    class Adapter(ProgressCaptureAdapter):
+        async def send(self, chat_id, content, reply_to=None, metadata=None):
+            result = await super().send(chat_id, content, reply_to, metadata)
+            if phase == "sending" and len(self.sent) == 2:
+                paused.set()
+                await asyncio.Event().wait()
+            return result
+
+        async def edit_message(self, chat_id, message_id, content):
+            nonlocal owned
+            result = await super().edit_message(chat_id, message_id, content)
+            if len(self.edits) == 1:
+                return result
+            owned = phase != "replaced"
+            return SendResult(success=False, error="retry after 23")
+
+    adapter = Adapter()
+
+    async def sleep(delay):
+        nonlocal now
+        now += delay
+        if len(adapter.edits) == 1 and delay > 1:
+            progress.callback("tool.started", "third")
+            if phase != "cancel":
+                return
+        elif len(adapter.sent) < 2:
+            return
+        if phase == "fallback_cancel":
+            progress.callback("tool.started", "fourth")
+        paused.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(
+        tool_progress,
+        "asyncio",
+        SimpleNamespace(sleep=sleep, CancelledError=asyncio.CancelledError),
+    )
+    monkeypatch.setattr(tool_progress, "time", SimpleNamespace(monotonic=lambda: now))
+    middle = "second" if phase == "repeat" else "middle"
+    changed = "⚙️ second... (×3)" if phase == "repeat" else "⚙️ middle..."
+    for name in ["first", "second", "second", middle]:
+        progress.callback("tool.started", name)
+    task = asyncio.create_task(
+        progress.deliver({source.platform: adapter}, source, metadata, owns_claim=lambda: owned)
+    )
+    task.add_done_callback(lambda _: paused.set())
+    try:
+        await asyncio.wait_for(paused.wait(), 3)
+    finally:
+        task.cancel()
+        await task
+
+    assert [m["content"] for m in adapter.edits] == [
+        "⚙️ first...\n⚙️ second... (×2)",
+        ("⚙️ first..." if phase == "repeat" else "⚙️ first...\n⚙️ second... (×2)")
+        + f"\n{changed}\n⚙️ third...",
+    ]
+    expected = ["⚙️ first..."]
+    if phase != "replaced":
+        expected.append(f"{changed}\n⚙️ third...")
+    if phase == "fallback_cancel":
+        expected.append("⚙️ fourth...")
+    assert [m["content"] for m in adapter.sent] == expected
+    assert all(m["metadata"] == metadata for m in adapter.sent)

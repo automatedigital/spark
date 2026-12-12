@@ -67,15 +67,6 @@ class ToolProgress:
             self._count = 1
         self._queue.put((msg, self._count))
 
-    def _consume(self, lines: list[str]) -> str:
-        """Apply the next line or repeat count, including during the final drain."""
-        msg, count = self._queue.get_nowait()
-        if count == 1:
-            lines.append(msg)
-        elif lines:
-            lines[-1] = f"{msg} (×{count})"
-        return lines[-1] if lines else msg
-
     async def deliver(
         self,
         adapters: Mapping[Platform, BasePlatformAdapter],
@@ -105,17 +96,50 @@ class ToolProgress:
         _last_edit_ts = 0.0  # Throttle edits to avoid Telegram flood control
         _PROGRESS_EDIT_INTERVAL = 1.5  # Minimum seconds between edits
 
-        pending_edit = False
+        pending_from = 0
+
+        def consume() -> None:
+            nonlocal pending_from
+            msg, count = self._queue.get_nowait()
+            if count == 1:
+                progress_lines.append(msg)
+            else:
+                progress_lines[-1] = f"{msg} (×{count})"
+            # A repeat can update the last line of an already delivered batch.
+            pending_from = min(pending_from, len(progress_lines) - 1)
+
+        async def flush() -> None:
+            nonlocal can_edit, pending_from
+            if can_edit:
+                result = await adapter.edit_message(
+                    chat_id=source.chat_id,
+                    message_id=progress_msg_id,
+                    content="\n".join(progress_lines),
+                )
+                if result.success:
+                    pending_from = len(progress_lines)
+                    return
+                error = (getattr(result, "error", "") or "").lower()
+                if "flood" in error or "retry after" in error:
+                    logger.info("[%s] Progress edits disabled due to flood control", adapter.name)
+                can_edit = False
+
+            if owns_claim():
+                content = "\n".join(progress_lines[pending_from:])
+                # Cancellation during a send leaves its outcome unknown. Never
+                # replay that send in the final drain.
+                pending_from = len(progress_lines)
+                await adapter.send(chat_id=source.chat_id, content=content, metadata=metadata)
+
         while owns_claim():
             try:
                 # Keep the idle wait inside the cancellation boundary. A
                 # throttled line can already be buffered with an empty queue.
                 try:
-                    msg = self._consume(progress_lines)
+                    consume()
                 except queue.Empty:
                     await asyncio.sleep(0.3)
                     continue
-                pending_edit = True
 
                 # Throttle edits: batch rapid tool updates into fewer
                 # API calls to avoid hitting Telegram flood control.
@@ -132,44 +156,16 @@ class ToolProgress:
                     if can_edit and not self._queue.empty():
                         continue
 
-                if can_edit and progress_msg_id is not None:
-                    # Try to edit the existing progress message
-                    full_text = "\n".join(progress_lines)
-                    result = await adapter.edit_message(
-                        chat_id=source.chat_id,
-                        message_id=progress_msg_id,
-                        content=full_text,
-                    )
-                    if not result.success:
-                        _err = (getattr(result, "error", "") or "").lower()
-                        if "flood" in _err or "retry after" in _err:
-                            # Flood control hit — disable further edits,
-                            # switch to sending new messages only for
-                            # important updates.  Don't block 23s.
-                            logger.info(
-                                "[%s] Progress edits disabled due to flood control",
-                                adapter.name,
-                            )
-                        can_edit = False
-                        if not owns_claim():
-                            return
-                        await adapter.send(chat_id=source.chat_id, content=msg, metadata=metadata)
+                if progress_msg_id is not None:
+                    await flush()
                 else:
-                    if can_edit:
-                        # First tool: send all accumulated text as new message
-                        full_text = "\n".join(progress_lines)
-                        result = await adapter.send(
-                            chat_id=source.chat_id, content=full_text, metadata=metadata
-                        )
-                    else:
-                        # Editing unsupported: send just this line
-                        result = await adapter.send(
-                            chat_id=source.chat_id, content=msg, metadata=metadata
-                        )
+                    result = await adapter.send(
+                        chat_id=source.chat_id, content="\n".join(progress_lines), metadata=metadata
+                    )
                     if result.success and result.message_id:
                         progress_msg_id = result.message_id
+                        pending_from = len(progress_lines)
 
-                pending_edit = False
                 _last_edit_ts = time.monotonic()
 
                 # Restore typing indicator
@@ -179,25 +175,18 @@ class ToolProgress:
 
             except asyncio.CancelledError:
                 # Both completion and Stop cancel this task. Only an owned turn
-                # may flush queued progress to the original message.
+                # may flush queued progress.
                 if not owns_claim():
                     return
                 # Drain remaining queued messages
                 while not self._queue.empty():
                     try:
-                        self._consume(progress_lines)
-                        pending_edit = True
-                    except Exception:
+                        consume()
+                    except queue.Empty:
                         break
-                # Final edit with all remaining tools (only if editing works)
-                if pending_edit and can_edit and progress_lines and progress_msg_id:
-                    full_text = "\n".join(progress_lines)
+                if progress_msg_id and pending_from < len(progress_lines):
                     try:
-                        await adapter.edit_message(
-                            chat_id=source.chat_id,
-                            message_id=progress_msg_id,
-                            content=full_text,
-                        )
+                        await flush()
                     except Exception:
                         logger.debug("Ignoring error in ToolProgress.deliver()", exc_info=True)
                 return
