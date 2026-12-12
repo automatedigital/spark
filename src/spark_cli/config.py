@@ -2711,11 +2711,11 @@ def migrate_config(interactive: bool = True, quiet: bool = False) -> dict[str, A
         # Platforms that intentionally exclude clarify (editor/gateway environments)
         _no_clarify_platforms = {"editor", "gateway", "singularity", "docker"}
         changed = False
-        for platform, toolsets in platform_toolsets.items():
+        for platform_name, toolsets in platform_toolsets.items():
             if (
                 isinstance(toolsets, list)
                 and "clarify" not in toolsets
-                and platform not in _no_clarify_platforms
+                and platform_name not in _no_clarify_platforms
             ):
                 toolsets.append("clarify")
                 toolsets.sort()
